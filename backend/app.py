@@ -1,18 +1,33 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+from itsdangerous import BadSignature, SignatureExpired, TimestampSigner
+import hmac
+import secrets
 from flask_mail import Mail, Message
 from flask_migrate import Migrate
-from models import db,Vote, Voter, OTPVerification, Admin, Candidate, Election, ActivityLog
-from config import Config
+try:
+    from backend.models import db, Vote, Voter, OTPVerification, Admin, Candidate, Election, ActivityLog
+    from backend.config import Config
+except ModuleNotFoundError:
+    from models import db, Vote, Voter, OTPVerification, Admin, Candidate, Election, ActivityLog
+    from config import Config
 import random
 import string
-import cv2
-import face_recognition
-import numpy as np
+try:
+    import cv2
+    import numpy as np
+except ModuleNotFoundError:
+    cv2 = None
+    np = None
+try:
+    import face_recognition
+except ModuleNotFoundError:
+    face_recognition = None
 import base64
 import os
 from datetime import datetime, timedelta
 import json
 import uuid
+import re
 from werkzeug.utils import secure_filename
 from fpdf import FPDF
 import io
@@ -22,18 +37,28 @@ import csv
 from sqlalchemy import func
 
 
-app = Flask(__name__)
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+app = Flask(
+    __name__,
+    template_folder=os.path.join(PROJECT_ROOT, 'frontend', 'templates'),
+    static_folder=os.path.join(PROJECT_ROOT, 'frontend', 'static'),
+)
 app.config.from_object(Config)
+app.config.setdefault('SESSION_COOKIE_HTTPONLY', True)
+app.config.setdefault('SESSION_COOKIE_SAMESITE', 'Lax')
+app.config.setdefault('SESSION_COOKIE_SECURE', False)
 
 
 # Session configuration
 app.config['SESSION_PERMANENT'] = False
 app.config['SESSION_TYPE'] = 'filesystem'
 app.permanent_session_lifetime = timedelta(minutes=30)
-app.config['CANDIDATE_PHOTO_FOLDER'] = os.path.join('static', 'uploads', 'candidate_photos')
-app.config['SYMBOL_FOLDER'] = os.path.join('static', 'uploads', 'symbols')
+app.config['CANDIDATE_PHOTO_FOLDER'] = app.config['CANDIDATE_PHOTO_FOLDER']
+app.config['SYMBOL_FOLDER'] = app.config['SYMBOL_FOLDER']
 
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
+def allowed_upload(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 db.init_app(app)
 mail = Mail(app)
@@ -54,10 +79,89 @@ if not os.path.exists(DATA_DIR):
     os.makedirs(DATA_DIR)
 
 # Initialize face detector
-facedetect = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+facedetect = None
+if cv2 is not None:
+    facedetect = cv2.CascadeClassifier(
+        cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+    )
 
 # Session storage for face scanning
 user_face_sessions = {}
+
+
+def get_csrf_token():
+    token = session.get('_csrf_token')
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session['_csrf_token'] = token
+    return token
+
+
+@app.context_processor
+def csrf_context():
+    return {'csrf_token': get_csrf_token}
+
+
+@app.before_request
+def validate_csrf():
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return None
+    submitted = request.headers.get('X-CSRF-Token')
+    if not submitted and request.is_json:
+        data = request.get_json(silent=True) or {}
+        submitted = data.get('csrf_token')
+    if not submitted:
+        submitted = request.form.get('csrf_token')
+    token = session.get('_csrf_token')
+    if not token or not submitted or not hmac.compare_digest(str(submitted), str(token)):
+        if request.is_json:
+            return jsonify({'success': False, 'message': 'Invalid CSRF token'}), 403
+        return jsonify({'success': False, 'message': 'Invalid CSRF token'}), 403
+    return None
+
+
+@app.after_request
+def inject_csrf_metadata(response):
+    if response.content_type and 'text/html' in response.content_type:
+        token = get_csrf_token()
+        body = response.get_data(as_text=True)
+        body = body.replace(
+            '<head>',
+            '<head>\n<meta name="csrf-token" content="%s">' % token,
+            1,
+        )
+        body = re.sub(
+            r'<form([^>]*)>',
+            lambda match: '<form%s>\n<input type="hidden" name="csrf_token" value="%s">' % (
+                match.group(1),
+                token,
+            ),
+            body,
+            flags=re.IGNORECASE,
+        )
+        csrf_script = """
+<script>
+(function () {
+  const originalFetch = window.fetch;
+  window.fetch = function (url, options) {
+    options = options || {};
+    const method = (options.method || 'GET').toUpperCase();
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      const headers = new Headers(options.headers || {});
+      const meta = document.querySelector('meta[name="csrf-token"]');
+      if (meta && !headers.has('X-CSRF-Token')) {
+        headers.set('X-CSRF-Token', meta.content);
+      }
+      options.headers = headers;
+    }
+    return originalFetch(url, options);
+  };
+})();
+</script>
+"""
+        body = body.replace('</body>', csrf_script + '</body>', 1)
+        response.set_data(body)
+    return response
 
 def log_activity(message):
     db.session.add(ActivityLog(message=message))
@@ -73,6 +177,39 @@ def create_tables_once():
 @app.before_request
 def make_session_permanent():
     session.permanent = True
+
+
+@app.before_request
+def protect_admin_routes():
+    protected_prefixes = (
+        '/view-voters',
+        '/add-voter',
+        '/delete-voter',
+        '/export-voter-list',
+        '/add-candidate',
+        '/candidate-info',
+        '/remove-candidate',
+        '/delete-candidate',
+        '/create-election',
+        '/assigned-election',
+        '/assign-election',
+        '/unassign-election',
+        '/make-election-live',
+        '/end-election',
+        '/schedule-voting',
+        '/admin-dashboard',
+        '/admin-results-page',
+        '/admin/toggle-live',
+        '/admin/publish-results',
+        '/admin/generate-report',
+        '/admin/export-votes',
+    )
+    if request.path in protected_prefixes or request.path.startswith(tuple(prefix + '/' for prefix in protected_prefixes)):
+        admin_login = session.get('admin_login', {})
+        if not session.get('admin_logged_in') or not admin_login.get('face_verified'):
+            if request.is_json:
+                return jsonify({'success': False, 'message': 'Unauthorized access'}), 401
+            return redirect(url_for('admin_login_step1'))
 
 def generate_otp():
     return ''.join(random.choices(string.digits, k=6))
@@ -101,8 +238,8 @@ def send_otp_email(email, otp, purpose="registration"):
         '''
         mail.send(msg)
         return True
-    except Exception as e:
-        print(f"Email error: {e}")
+    except Exception:
+        app.logger.exception("OTP email delivery failed")
         return False
 
 # Home page route
@@ -200,6 +337,8 @@ def register_step2():
 
 @app.route('/api/start-face-scan', methods=['POST'])
 def start_face_scan():
+    if face_recognition is None or cv2 is None or np is None:
+        return jsonify({'error': 'Face recognition is unavailable'}), 503
     data = request.get_json()
     user_id = data.get('email', 'temp_user')
     if not user_id:
@@ -225,6 +364,8 @@ def process_face_frame():
 
     if not user_email or not image_data:
         return jsonify({'error': 'Missing email or image'}), 400
+    if face_recognition is None or cv2 is None or np is None:
+        return jsonify({'error': 'Face recognition is unavailable on this server'}), 503
 
     user_id = user_email  
 
@@ -299,14 +440,12 @@ def process_face_frame():
 def save_face_data_to_db(user_id, faces_data):
     try:
         if not faces_data:
-            print("❌ No face data provided.")
+            app.logger.warning("No face encoding data provided")
             return False
 
         # Average all face encodings
         faces_array = np.asarray(faces_data)
         avg_encoding = np.mean(faces_array, axis=0)
-
-        print("Saving face encoding for email:", repr(user_id))
 
         otp_record = OTPVerification.query.filter_by(email=user_id)\
                     .order_by(OTPVerification.created_at.desc()).first()
@@ -319,35 +458,19 @@ def save_face_data_to_db(user_id, faces_data):
             if 'registration_data' in session:
                 session['registration_data']['step'] = 3
                 session.modified = True
-                print("✅ Step set to 3 in session:", session['registration_data'])
-                
-            else:
-                print("⚠️ session['registration_data'] not found")
-
-            print("✅ Face encoding saved temporarily in OTPVerification")
             return True
-        else:
-            print("❌ OTPVerification entry not found for:", repr(user_id))
-            return False
+        app.logger.warning("OTP registration record not found")
+        return False
 
-    except Exception as e:
-        print(f"❌ Error saving face encoding: {e}")
+    except Exception:
+        app.logger.exception("Error saving temporary face encoding")
         return False
 
 
 @app.route('/register/step3')
 def register_step3():
-    print("📍 Step3 Route Triggered")
-    print("📦 session['registration_data']:", session.get('registration_data'))
-
     if 'registration_data' not in session:
-        print("❌ No registration_data found in session.")
         return redirect(url_for('register_step1'))
-    
-    # reg_data = session['registration_data']
-    # if reg_data.get('step') != 3:
-    #     print(f"❌ Step not valid. Got step={reg_data.get('step')}, expected 3")
-    #     return redirect(url_for('register_step1'))
     
     return render_template('register_step3.html')
 
@@ -396,9 +519,9 @@ def complete_registration():
 
         return jsonify({'success': True, 'message': 'Registration completed successfully'})
 
-    except Exception as e:
-        print(f"Registration error: {e}")
-        return jsonify({'success': False, 'message': f'Error: {str(e)}'})
+    except Exception:
+        app.logger.exception("Voter registration failed")
+        return jsonify({'success': False, 'message': 'Registration could not be completed'})
 
 
 
@@ -447,7 +570,8 @@ def voter_login_step1():
                 'step': 1,
                 'otp_verified': False,
                 'face_verified': False,
-                'login_time': datetime.utcnow().isoformat()
+                'login_time': datetime.utcnow().isoformat(),
+                'otp_sent_at': datetime.utcnow().isoformat()
             }
             session.modified = True
             return jsonify({'success': True, 'message': 'Credentials verified. OTP sent to your email.'})
@@ -500,6 +624,12 @@ def voter_login_resend_otp():
     if 'voter_login' not in session:
         return jsonify({'success': False, 'message': 'Session expired'})
 
+    last_sent = session['voter_login'].get('otp_sent_at')
+    if last_sent:
+        elapsed = (datetime.utcnow() - datetime.fromisoformat(last_sent)).total_seconds()
+        if elapsed < 60:
+            return jsonify({'success': False, 'message': 'Please wait before requesting another OTP'}), 429
+
     email = session['voter_login']['email']
     otp = generate_otp()
 
@@ -512,6 +642,8 @@ def voter_login_resend_otp():
     db.session.commit()
 
     if send_otp_email(email, otp, "login"):
+        session['voter_login']['otp_sent_at'] = datetime.utcnow().isoformat()
+        session.modified = True
         return jsonify({'success': True, 'message': 'OTP resent successfully'})
     else:
         return jsonify({'success': False, 'message': 'Error sending OTP'})
@@ -531,6 +663,8 @@ def voter_login_verify_face():
         session['voter_login'].get('step') < 2 or 
         not session['voter_login'].get('otp_verified')):
         return jsonify({'success': False, 'message': 'Unauthorized access'})
+    if face_recognition is None or cv2 is None or np is None:
+        return jsonify({'success': False, 'message': 'Face recognition is unavailable'}), 503
 
     data = request.get_json()
     image_data = data.get('image')
@@ -540,7 +674,7 @@ def voter_login_verify_face():
 
     try:
         voter_id = session['voter_login']['voter_id']
-        voter = Voter.query.get(voter_id)
+        voter = db.session.get(Voter, voter_id)
         
         if not voter:
             return jsonify({'success': False, 'message': 'Voter not found'})
@@ -591,60 +725,44 @@ def voter_login_verify_face():
         else:
             return jsonify({'success': False, 'message': 'Face verification failed. Please try again.'})
 
-    except Exception as e:
-        print(f"Face verification error: {e}")
+    except Exception:
+        app.logger.exception("Voter face verification failed")
         return jsonify({'success': False, 'message': 'Face verification error occurred'})
 
 @app.route('/check-login-status')
 def check_login_status():
-    print("Check login status called")  # Debug log
-    
     if ('voter_login' in session and 
         session['voter_login'].get('step') >= 3 and 
         session['voter_login'].get('face_verified')):
-        
-        print("Session found, fetching voter data")  # Debug log
-        
         # Fetch fresh data from database
         voter_id = session['voter_login']['voter_id']
-        voter = Voter.query.get(voter_id)
+        voter = db.session.get(Voter, voter_id)
         
         if voter:
-            print(f"Voter found: {voter.first_name}")  # Debug log
             return jsonify({
                 'logged_in': True,
                 'voter_name': voter.first_name,
                 'email': voter.email,
                 'voter_id': voter.id
             })
-        else:
-            print("Voter not found in database")  # Debug log
-            return jsonify({'logged_in': False})
-    else:
-        print("No valid session found")  # Debug log
         return jsonify({'logged_in': False})
+    return jsonify({'logged_in': False})
 
 from sqlalchemy.orm import joinedload
 import json
 @app.route('/voter-dashboard')
 def voter_dashboard():
-    print("Dashboard route called")  # Debug log
-    
     if ('voter_login' not in session or 
         session['voter_login'].get('step') < 3 or 
         not session['voter_login'].get('face_verified')):
-        print("Redirecting to login - invalid session")  # Debug log
         return redirect(url_for('voter_login_step1'))
 
     voter_id = session['voter_login']['voter_id']
-    voter = Voter.query.get(voter_id)
+    voter = db.session.get(Voter, voter_id)
     
     if not voter:
-        print("Voter not found, clearing session") 
         session.pop('voter_login', None)
         return redirect(url_for('voter_login_step1'))
-
-    print(f"Rendering dashboard for voter: {voter.first_name}")  
     
     total_elections = Election.query.filter_by(is_assigned=True).count()
     live_elections = Election.query.options(joinedload(Election.candidates)).filter(
@@ -700,7 +818,7 @@ def voter_profile():
         return redirect(url_for('voter_login_step1'))
 
     voter_id = session['voter_login']['voter_id']
-    voter = Voter.query.get(voter_id)
+    voter = db.session.get(Voter, voter_id)
     
     if not voter:
         session.pop('voter_login', None)
@@ -734,6 +852,8 @@ def cast_vote():
         session['voter_login'].get('step') < 3 or 
         not session['voter_login'].get('face_verified')):
         return jsonify({'success': False, 'message': 'Unauthorized access'})
+    if face_recognition is None or cv2 is None or np is None:
+        return jsonify({'success': False, 'message': 'Face recognition is unavailable'}), 503
 
     data = request.get_json()
     election_id = data.get('election_id')
@@ -745,10 +865,25 @@ def cast_vote():
 
     try:
         voter_id = session['voter_login']['voter_id']
-        voter = Voter.query.get(voter_id)
+        voter = db.session.get(Voter, voter_id)
 
         if not voter:
             return jsonify({'success': False, 'message': 'Voter not found'})
+
+        election = db.session.get(Election, election_id)
+        if not election:
+            return jsonify({'success': False, 'message': 'Election not found'}), 404
+        if not election.is_assigned or election.status != 'Live':
+            return jsonify({'success': False, 'message': 'Election is not available for voting'}), 409
+        now = datetime.utcnow()
+        if election.voting_start and now < election.voting_start:
+            return jsonify({'success': False, 'message': 'Voting has not started'}), 409
+        if election.voting_end and now > election.voting_end:
+            return jsonify({'success': False, 'message': 'Voting has ended'}), 409
+
+        candidate = db.session.get(Candidate, candidate_id)
+        if not candidate or candidate.election_id != election.election_id:
+            return jsonify({'success': False, 'message': 'Invalid candidate for this election'}), 400
 
         # Verify face again before voting
         if ',' in face_image:
@@ -784,7 +919,7 @@ def cast_vote():
         face_distance = distances[0]
         face_match = face_distance < 0.5
 
-        print(f"Face Distance: {face_distance}, Match: {face_match}")
+        app.logger.debug("Vote face match=%s", face_match)
 
         if not face_match:
             return jsonify({'success': False, 'message': 'Face verification failed for voting'})
@@ -806,12 +941,18 @@ def cast_vote():
             election_id=election_id
         )
         db.session.add(new_vote)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Failed to store vote")
+            return jsonify({'success': False, 'message': 'Vote could not be recorded'}), 409
 
         return jsonify({'success': True, 'message': '✅ Vote cast successfully!'})
 
-    except Exception as e:
-        print(f"Vote casting error: {e}")
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Vote casting error")
         return jsonify({'success': False, 'message': 'Error casting vote'})
 
 @app.route('/voter-results-page', methods=['GET', 'POST'])
@@ -839,7 +980,7 @@ def voter_results_page():
 
     if request.method == 'POST':
         election_id = request.form.get('election_id')
-        election = Election.query.get(election_id)
+        election = db.session.get(Election, election_id)
 
         if not election:
             flash("Invalid election selected.", "error")
@@ -887,24 +1028,7 @@ def success():
 
 @app.route('/admin_login')
 def admin_login():
-    return render_template('admin_login.html')
-
-# Debug routes
-@app.route('/debug-session')
-def debug_session():
-    return jsonify({
-        'session_data': dict(session),
-        'has_registration_data': 'registration_data' in session,
-        'has_voter_login': 'voter_login' in session,
-        'session_id': request.cookies.get('session')
-    })
-
-@app.route('/debug-voter-session')
-def debug_voter_session():
-    return jsonify({
-        'voter_login_session': session.get('voter_login', {}),
-        'session_id': request.cookies.get('session')
-    })
+    return redirect(url_for('admin_login_step1'))
 
 
 
@@ -920,16 +1044,9 @@ def admin_login_redirect():
 @app.route('/admin-login/step1', methods=['GET', 'POST'])
 def admin_login_step1():
     if request.method == 'POST':
-        print("✅ Received POST request")
-        print("Headers:", request.headers)
-        print("is_json:", request.is_json)
-        print("Content-Type:", request.content_type)
-
         try:
             data = request.get_json()
-            print("📦 Raw JSON data:", data)
-        except Exception as e:
-            print("❌ Error parsing JSON:", e)
+        except Exception:
             return jsonify({'success': False, 'message': 'Invalid JSON format'})
 
         email = data.get('email')
@@ -961,7 +1078,8 @@ def admin_login_step1():
                 'email': admin.email,
                 'step': 1,
                 'otp_verified': False,
-                'face_verified': False
+                'face_verified': False,
+                'otp_sent_at': datetime.utcnow().isoformat()
             }
             session.modified = True
             return jsonify({'success': True, 'message': 'OTP sent successfully'})
@@ -1006,6 +1124,29 @@ def admin_login_verify_otp():
     return jsonify({'success': True, 'message': 'OTP verified successfully'})
 
 
+@app.route('/admin-login/resend-otp', methods=['POST'])
+def admin_login_resend_otp():
+    if 'admin_login' not in session:
+        return jsonify({'success': False, 'message': 'Session expired'})
+
+    last_sent = session['admin_login'].get('otp_sent_at')
+    if last_sent:
+        elapsed = (datetime.utcnow() - datetime.fromisoformat(last_sent)).total_seconds()
+        if elapsed < 60:
+            return jsonify({'success': False, 'message': 'Please wait before requesting another OTP'}), 429
+
+    email = session['admin_login']['email']
+    otp = generate_otp()
+    OTPVerification.query.filter_by(email=email).delete()
+    db.session.add(OTPVerification(email=email, otp=otp))
+    db.session.commit()
+    if send_otp_email(email, otp, "admin login"):
+        session['admin_login']['otp_sent_at'] = datetime.utcnow().isoformat()
+        session.modified = True
+        return jsonify({'success': True, 'message': 'OTP resent successfully'})
+    return jsonify({'success': False, 'message': 'Error sending OTP'})
+
+
              # step - 3
 
 @app.route('/admin-login/face-verify', methods=['GET', 'POST'] )
@@ -1020,7 +1161,11 @@ def admin_face_verification():
 def admin_verify_face():
     if 'admin_login' not in session or not session['admin_login'].get('otp_verified'):
         return jsonify({'success': False, 'message': 'Unauthorized access'})
+    if face_recognition is None or cv2 is None or np is None:
+        return jsonify({'success': False, 'message': 'Face recognition is unavailable'}), 503
 
+    if face_recognition is None or cv2 is None or np is None:
+        return jsonify({'success': False, 'message': 'Face recognition is unavailable'}), 503
     data = request.get_json()
     image_data = data.get('image')
 
@@ -1059,8 +1204,8 @@ def admin_verify_face():
         else:
             return jsonify({'success': False, 'message': 'Face verification failed'})
 
-    except Exception as e:
-        print(f"Admin face verification error: {e}")
+    except Exception:
+        app.logger.exception("Admin face verification failed")
         return jsonify({'success': False, 'message': 'Error verifying face'})
 
 # step - 3 wala template render krenge
@@ -1111,8 +1256,8 @@ def admin_register_face():
 
         return jsonify({'success': True, 'message': 'Face registered successfully'})
 
-    except Exception as e:
-        print("Face registration error:", e)
+    except Exception:
+        app.logger.exception("Admin face registration failed")
         return jsonify({'success': False, 'message': 'Internal error'})
 
 
@@ -1163,7 +1308,8 @@ def add_voter():
         first_name = request.form['first_name']
         email = request.form['email']
         password = request.form['password']
-        new_voter = Voter(first_name=first_name, email=email, password_hash=password)
+        new_voter = Voter(first_name=first_name, email=email)
+        new_voter.set_password(password)
         db.session.add(new_voter)
         db.session.commit()
         log_activity(f"New voter registered: {first_name}")
@@ -1204,12 +1350,13 @@ def download_voter_list():
 # Add Candidate
 import os
 from werkzeug.utils import secure_filename
-from models import db, Candidate
+try:
+    from backend.models import db, Candidate
+except ModuleNotFoundError:
+    from models import db, Candidate
 from flask import  flash
 from werkzeug.exceptions import RequestEntityTooLarge
 import traceback
-app.secret_key = 'your_secret_key'
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///database.db'
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB limit
 
 
@@ -1227,12 +1374,15 @@ def add_candidate():
             education = request.form['education']
             description = request.form['description']
             election_id = request.form['election_id']
-            election= Election.query.get(election_id)
+            election = db.session.get(Election, election_id)
 
             # Handle photo upload
             photo = request.files['photo']
             photo_filename = None
             if photo and photo.filename:
+                if not allowed_upload(photo.filename):
+                    flash("Photo format is not allowed.", "warning")
+                    return redirect(url_for('add_candidate'))
                 photo_filename = secure_filename(photo.filename)
                 photo.save(os.path.join(app.config['CANDIDATE_PHOTO_FOLDER'], photo_filename))
                 
@@ -1244,6 +1394,9 @@ def add_candidate():
             symbol_file = request.files['symbol']
             symbol_filename = None
             if symbol_file and symbol_file.filename:
+                if not allowed_upload(symbol_file.filename):
+                    flash("Symbol format is not allowed.", "warning")
+                    return redirect(url_for('add_candidate'))
                 symbol_filename = secure_filename(symbol_file.filename)
                 symbol_file.save(os.path.join(app.config['SYMBOL_FOLDER'], symbol_filename))
             else:
@@ -1302,7 +1455,7 @@ def candidate_info():
     if request.method == 'POST':
         election_id = request.form.get('election_id')
         if election_id:
-            selected_election = Election.query.get(election_id)
+            selected_election = db.session.get(Election, election_id)
             candidates = Candidate.query.filter_by(election_id=election_id).all()
 
         else:
@@ -1333,7 +1486,10 @@ def delete_candidate(candidate_id):
 
 
 # Create Election
-from models import Election
+try:
+    from backend.models import Election
+except ModuleNotFoundError:
+    from models import Election
 @app.route('/create-election', methods=['GET', 'POST'])
 def create_election():
     if request.method == 'POST':
@@ -1388,7 +1544,7 @@ def assign_election(election_id):
         return jsonify({'success': False, 'message': 'Unauthorized access'}), 401
 
     try:
-        election = Election.query.get(election_id)
+        election = db.session.get(Election, election_id)
         if election:
             election.is_assigned = True
             db.session.commit()
@@ -1403,7 +1559,7 @@ def assign_election(election_id):
 @app.route('/unassign-election/<int:election_id>', methods=['POST'])
 def unassign_election(election_id):
     try:
-        election = Election.query.get(election_id)
+        election = db.session.get(Election, election_id)
         if election:
             election.is_assigned = False  
             db.session.commit()
@@ -1416,7 +1572,7 @@ def unassign_election(election_id):
 
 @app.route('/make-election-live/<int:election_id>', methods=['POST'])
 def make_election_live(election_id):
-    election = Election.query.get(election_id)
+    election = db.session.get(Election, election_id)
     if election:
         election.status = 'Live'
         election.is_assigned = True 
@@ -1425,7 +1581,7 @@ def make_election_live(election_id):
 
 @app.route('/end-election/<int:election_id>', methods=['POST'])
 def end_election(election_id):
-    election = Election.query.get(election_id)
+    election = db.session.get(Election, election_id)
     if election:
         election.status = 'Ended'
         db.session.commit()
@@ -1443,14 +1599,14 @@ def schedule_voting():
     voting_end = data.get('voting_end')
 
     try:
-        election = Election.query.get(election_id)
+        election = db.session.get(Election, election_id)
         election.voting_start = datetime.fromisoformat(voting_start)
         election.voting_end = datetime.fromisoformat(voting_end)
         election.is_assigned = True
         db.session.commit()
         return jsonify({'message': 'Voting schedule updated successfully!'})
-    except Exception as e:
-        print("Schedule error:", e)
+    except Exception:
+        app.logger.exception("Election schedule update failed")
         return jsonify({'message': 'Failed to update voting schedule'}), 500
 
 
@@ -1468,7 +1624,7 @@ def admin_results_page():
     if request.method == 'POST':
         election_id = request.form.get('election_id')
         if election_id:
-            selected_election = Election.query.get(election_id)
+            selected_election = db.session.get(Election, election_id)
             session['current_election_id'] = election_id
             candidates = Candidate.query.filter_by(election_id=election_id).all()
             candidates_dict = {candidate.candidate_id: candidate for candidate in candidates}
@@ -1498,7 +1654,7 @@ def toggle_live():
     if not election_id:
         return jsonify({'message': 'Election not selected'}), 400
 
-    election = Election.query.get(election_id)
+    election = db.session.get(Election, election_id)
     if not election:
         return jsonify({'message': 'Election not found'}), 404
 
@@ -1512,7 +1668,7 @@ def publish_results():
     if not election_id:
         return jsonify({'message': 'Election not selected'}), 400
 
-    election = Election.query.get(election_id)
+    election = db.session.get(Election, election_id)
     if not election:
         return jsonify({'message': 'Election not found'}), 404
 
@@ -1566,25 +1722,8 @@ def export_votes():
 if __name__ == '__main__':
     with app.app_context():
         db.create_all()
-        from models import Admin
-        import bcrypt
-        
-        password = 'admin123'  
-        hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-
-        existing_admin = Admin.query.filter_by(email='sukesh2294@gmail.com').first()
-        if not existing_admin:
-            admin = Admin( 
-                full_name='Sukesh Kumar',
-                email='sukesh2294@gmail.com',
-                password_hash=hashed,
-                created_at=datetime.utcnow()
-                )
-            db.session.add(admin)
-            db.session.commit()
-            print("✅ Admin added.")
-        else:
-            print("⚠️ Admin already exists.")
-    
-
-app.run(debug=True)
+    app.run(
+        host=os.getenv('HOST', '127.0.0.1'),
+        port=int(os.getenv('PORT', '5000')),
+        debug=os.getenv('FLASK_DEBUG', 'false').lower() == 'true',
+    )

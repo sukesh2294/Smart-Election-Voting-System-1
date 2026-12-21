@@ -1,23 +1,13 @@
-# init_db.py
+"""Create missing database tables without resetting existing data."""
 
-# from app import app, db
-# from models import Candidate  # Optional: also import Admin, Voter if you want all tables
-
-# with app.app_context():
-#     print("🛠️ Recreating all tables...")
-#     db.create_all()
-
-#     print("✅ Database reset successful.")
+from backend.app import app
+from backend.models import db
 
 
-from models import Voter
-import json
-import numpy as np
+with app.app_context():
+    db.create_all()
 
-v = Voter.query.filter_by(email="your_voter_email@example.com").first()
-encoding = json.loads(v.face_encoding)
-arr = np.array(encoding)
+import logging
 
-print("Type:", type(encoding))
-print("Shape:", arr.shape)
-print("Preview:", encoding[:5])
+logging.basicConfig(level=logging.INFO)
+logging.getLogger(__name__).info("Database tables verified")
